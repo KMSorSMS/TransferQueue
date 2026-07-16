@@ -53,6 +53,14 @@ backend:
     # Network device name.
     # Set to "" to let Mooncake auto-select available devices.
     device_name: ""
+    # Opt-in: return views into pooled registered GET buffers. The caller must
+    # invoke result._tq_release() after consuming/copying the returned data.
+    zero_copy: false
+    # Persistent registered buffers shared by pooled operations and live
+    # zero-copy GET results.
+    pool_slabs: 8
+    pool_slab_mb: 1024
+    pool_borrow_timeout_s: 30.0
 
   # For Yuanrong:
   Yuanrong:

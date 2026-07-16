@@ -689,7 +689,18 @@ class KVStorageManager(StorageManager):
         values = self.storage_client.get(
             keys=keys, shapes=shapes, dtypes=dtypes, custom_backend_meta=custom_backend_meta
         )
-        return self._merge_tensors_to_tensordict(metadata, values)
+        release = getattr(values, "_tq_release", None)
+        try:
+            result = self._merge_tensors_to_tensordict(metadata, values)
+            if release is not None:
+                # Preserve Mooncake's explicit slab ownership across the flat
+                # storage-client result -> public TensorDict conversion.
+                object.__setattr__(result, "_tq_release", release)
+            return result
+        except BaseException:
+            if release is not None:
+                release()
+            raise
 
     async def clear_data(self, metadata: BatchMeta) -> None:
         """Remove stored data associated with the given metadata."""
