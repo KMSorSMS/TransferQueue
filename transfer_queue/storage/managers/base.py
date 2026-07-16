@@ -15,12 +15,14 @@
 
 import asyncio
 import itertools
+import math
 import os
 import threading
 import time
 import weakref
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -57,6 +59,30 @@ def _run_notify_loop(notify_loop: asyncio.AbstractEventLoop) -> None:
 
 LIMIT_THREADS_PER_MANAGER_IN_DRIVER = 8
 LIMIT_THREADS_PER_MANAGER_IN_RAY_ACTOR = 4
+
+
+@dataclass(frozen=True)
+class _DirectGetFieldLayout:
+    """One field's final zero-copy representation inside a batch buffer."""
+
+    name: str
+    dtype: torch.dtype
+    shapes: tuple[tuple[int, ...], ...]
+    region_offset: int
+    region_nbytes: int
+    kind: str
+    value_shape: tuple[int, ...]
+    jagged_offsets: tuple[int, ...] | None = None
+
+
+@dataclass(frozen=True)
+class _DirectGetBatchLayout:
+    """Field-major destinations matching ``KVStorageManager._generate_keys``."""
+
+    fields: tuple[_DirectGetFieldLayout, ...]
+    key_offsets: tuple[int, ...]
+    key_nbytes: tuple[int, ...]
+    total_nbytes: int
 
 
 class StorageManager(ABC):
@@ -426,6 +452,7 @@ class KVStorageManager(StorageManager):
             raise ValueError("Missing client_name in config")
         super().__init__(controller_info, config)
         self.storage_client = StorageClientFactory.create(client_name, config)
+        self._direct_batch_get = bool(config.get("zero_copy", False))
         self._multi_threads_executor: ThreadPoolExecutor | None = None
         self._executor_finalizer = weakref.finalize(self, self._shutdown_executor, self._multi_threads_executor)
 
@@ -613,6 +640,144 @@ class KVStorageManager(StorageManager):
             )
         return shapes, dtypes, custom_backend_meta_list
 
+    @staticmethod
+    def _plan_direct_get_layout(metadata: BatchMeta) -> _DirectGetBatchLayout | None:
+        """Plan a copy-free final TensorDict layout, or reject unsupported data.
+
+        Dense fields require identical per-sample shapes. Jagged fields may
+        vary only in their leading dimension and must have identical trailing
+        dimensions, which is exactly the representation accepted by
+        ``nested_tensor_from_jagged`` without copying its values buffer.
+        """
+        num_samples = len(metadata.global_indexes)
+        if num_samples == 0:
+            return None
+
+        fields: list[_DirectGetFieldLayout] = []
+        key_offsets: list[int] = []
+        key_nbytes: list[int] = []
+        next_region_offset = 0
+
+        for field_name in sorted(metadata.field_names):
+            raw_shapes = metadata.get_shapes(field_name)
+            raw_dtypes = metadata.get_dtypes(field_name)
+            if len(raw_shapes) != num_samples or len(raw_dtypes) != num_samples:
+                return None
+            if not raw_dtypes or not isinstance(raw_dtypes[0], torch.dtype):
+                return None  # NonTensorStack or an unknown backend representation.
+            dtype = raw_dtypes[0]
+            if any(sample_dtype != dtype for sample_dtype in raw_dtypes):
+                return None
+
+            try:
+                element_size = torch.empty((), dtype=dtype).element_size()
+                shapes = tuple(tuple(int(dim) for dim in shape) for shape in raw_shapes)
+            except (TypeError, ValueError, RuntimeError):
+                return None
+            if element_size <= 0 or any(dim < 0 for shape in shapes for dim in shape):
+                return None
+
+            sample_nbytes = tuple(math.prod(shape) * element_size for shape in shapes)
+            region_offset = (
+                (next_region_offset + element_size - 1) // element_size * element_size
+            )
+            region_nbytes = sum(sample_nbytes)
+
+            if all(shape == shapes[0] for shape in shapes):
+                kind = "dense"
+                value_shape = (num_samples, *shapes[0])
+                jagged_offsets = None
+            else:
+                rank = len(shapes[0])
+                if (
+                    rank == 0
+                    or any(len(shape) != rank for shape in shapes)
+                    or any(shape[1:] != shapes[0][1:] for shape in shapes)
+                ):
+                    return None
+                cumulative = [0]
+                for shape in shapes:
+                    cumulative.append(cumulative[-1] + shape[0])
+                kind = "jagged"
+                value_shape = (cumulative[-1], *shapes[0][1:])
+                jagged_offsets = tuple(cumulative)
+
+            sample_offset = region_offset
+            for nbytes in sample_nbytes:
+                key_offsets.append(sample_offset)
+                key_nbytes.append(nbytes)
+                sample_offset += nbytes
+            assert sample_offset == region_offset + region_nbytes
+
+            fields.append(
+                _DirectGetFieldLayout(
+                    name=field_name,
+                    dtype=dtype,
+                    shapes=shapes,
+                    region_offset=region_offset,
+                    region_nbytes=region_nbytes,
+                    kind=kind,
+                    value_shape=value_shape,
+                    jagged_offsets=jagged_offsets,
+                )
+            )
+            next_region_offset = region_offset + region_nbytes
+
+        return _DirectGetBatchLayout(
+            fields=tuple(fields),
+            key_offsets=tuple(key_offsets),
+            key_nbytes=tuple(key_nbytes),
+            total_nbytes=next_region_offset,
+        )
+
+    def _try_get_data_direct(self, metadata: BatchMeta, keys: list[str]) -> TensorDict | None:
+        """RDMA a tensor-only batch directly into its final TensorDict layout."""
+        borrow = getattr(self.storage_client, "borrow_registered_batch_buffer", None)
+        get_into = getattr(self.storage_client, "get_into_registered", None)
+        if not callable(borrow) or not callable(get_into):
+            return None
+
+        layout = self._plan_direct_get_layout(metadata)
+        if layout is None or len(keys) != len(layout.key_offsets):
+            return None
+
+        lease = borrow(layout.total_nbytes)
+        if lease is None:
+            return None
+        buffer = lease.buffer
+        destination_ptrs = [buffer.data_ptr() + offset for offset in layout.key_offsets]
+
+        try:
+            get_into(keys, destination_ptrs, list(layout.key_nbytes))
+        except BaseException:
+            lease.release()
+            raise
+
+        try:
+            result_fields: dict[str, Tensor] = {}
+            for field in layout.fields:
+                byte_region = buffer.narrow(0, field.region_offset, field.region_nbytes)
+                values = byte_region.view(field.dtype).view(field.value_shape)
+                if field.kind == "dense":
+                    result_fields[field.name] = values
+                else:
+                    assert field.jagged_offsets is not None
+                    offsets = torch.tensor(field.jagged_offsets, dtype=torch.int64)
+                    result_fields[field.name] = torch.nested.nested_tensor_from_jagged(
+                        values, offsets=offsets
+                    )
+
+            result = TensorDict(result_fields, batch_size=len(metadata.global_indexes))
+            # The bound method retains the lease, which retains the registered
+            # buffer. Views are valid through the consumer's H2D copy and only
+            # become reusable after this explicit, idempotent release.
+            object.__setattr__(result, "_tq_release", lease.release)
+            return result
+        except (RuntimeError, TypeError, ValueError) as e:
+            lease.release()
+            logger.warning(f"direct TensorDict view construction failed ({e}); using copy path")
+            return None
+
     async def put_data(
         self, data: TensorDict, metadata: BatchMeta, data_parser: Callable[[Any], Any] | None = None
     ) -> None:
@@ -685,6 +850,10 @@ class KVStorageManager(StorageManager):
             logger.warning("Attempted to get data, but metadata contains no fields.")
             return TensorDict({}, batch_size=len(metadata))
         keys = self._generate_keys(metadata.field_names, metadata.global_indexes)
+        if self._direct_batch_get:
+            direct_result = self._try_get_data_direct(metadata, keys)
+            if direct_result is not None:
+                return direct_result
         shapes, dtypes, custom_backend_meta = self._get_shape_type_custom_backend_meta_list(metadata)
         values = self.storage_client.get(
             keys=keys, shapes=shapes, dtypes=dtypes, custom_backend_meta=custom_backend_meta
